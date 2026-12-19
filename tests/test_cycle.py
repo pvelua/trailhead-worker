@@ -150,6 +150,28 @@ async def test_a_provider_outage_writes_nothing_rather_than_guessing():
     assert client.posts == [], "the worker must never write a guess"
 
 
+async def test_a_cycle_where_every_provider_call_fails_exits_cleanly_and_the_next_runs():
+    """N2's done-when, stated literally: not one tolerant cycle, but that polling
+    keeps going afterwards with no leftover state from the all-failing cycle."""
+    client = FakeClient([trail("t_a"), trail("t_b"), trail("t_c")])
+    provider = FakeProvider(error=ProviderError("upstream down"))
+    cycle = PollingCycle(client, provider)
+
+    first = await cycle.run_once()
+    assert first.posted == 0
+    assert first.provider_failures == 3
+    assert client.posts == []
+
+    # The provider recovers; the very next cycle must behave as if the first
+    # never happened -- no trail stuck "skipped", no stale buffer, no raise.
+    provider.error = None
+    second = await cycle.run_once()
+
+    assert second.posted == 3
+    assert second.provider_failures == 0
+    assert [tid for tid, _ in client.posts] == ["t_a", "t_b", "t_c"]
+
+
 async def test_an_unknown_trail_is_skipped_and_the_cycle_continues():
     client = FakeClient(
         [trail("t_a"), trail("t_b")],

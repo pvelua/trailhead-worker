@@ -7,6 +7,7 @@ this module knows the provider's name or its field spellings.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from datetime import date as date_type, datetime, timedelta, timezone
@@ -39,6 +40,13 @@ FORECAST_DAILY = (
 # Measured 2026-09-17: 16 rows come back starting with today, the last is
 # entirely null, and today is excluded -- so 14 days is the usual yield, not 15.
 FORECAST_DAYS_REQUESTED = 16
+
+# N2 (contract section 10): a provider timeout, 5xx or 429 is retried with
+# bounded backoff before it becomes a ProviderError, the same shape
+# TrailheadClient already uses for the ingest path. A malformed payload is
+# never retried -- see `_get` for why.
+DEFAULT_MAX_ATTEMPTS = 4
+DEFAULT_BACKOFF_BASE_SECONDS = 1.0
 
 
 def _utc_now() -> datetime:
@@ -126,10 +134,17 @@ class OpenMeteoProvider:
         client: httpx.AsyncClient,
         endpoint: str = ENDPOINT,
         clock: Callable[[], datetime] = _utc_now,
+        *,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        backoff_base_seconds: float = DEFAULT_BACKOFF_BASE_SECONDS,
+        sleep=asyncio.sleep,
     ) -> None:
         self._client = client
         self._endpoint = endpoint
         self._clock = clock
+        self._max_attempts = max_attempts
+        self._backoff_base = backoff_base_seconds
+        self._sleep = sleep
 
     async def fetch(self, latitude: float, longitude: float) -> WeatherReading:
         params = {
@@ -139,15 +154,7 @@ class OpenMeteoProvider:
             "past_days": PAST_DAYS,
             "timezone": "UTC",
         }
-        try:
-            response = await self._client.get(self._endpoint, params=params)
-            response.raise_for_status()
-            payload = response.json()
-        except httpx.HTTPError as exc:
-            raise ProviderError(f"open-meteo request failed: {exc}") from exc
-        except ValueError as exc:
-            raise ProviderError(f"open-meteo returned invalid JSON: {exc}") from exc
-
+        payload = await self._get(params, what="observation")
         return self._to_reading(payload, self._clock())
 
     async def fetch_forecast(self, latitude: float, longitude: float) -> Forecast:
@@ -159,18 +166,79 @@ class OpenMeteoProvider:
             "past_days": 0,
             "timezone": "UTC",
         }
-        try:
-            response = await self._client.get(self._endpoint, params=params)
-            response.raise_for_status()
-            payload = response.json()
-        except httpx.HTTPError as exc:
-            raise ProviderError(f"open-meteo forecast request failed: {exc}") from exc
-        except ValueError as exc:
-            raise ProviderError(
-                f"open-meteo returned invalid JSON for the forecast: {exc}"
-            ) from exc
-
+        payload = await self._get(params, what="forecast")
         return self._to_forecast(payload, self._clock())
+
+    async def _get(self, params: dict, *, what: str) -> dict:
+        """GET the endpoint, retrying a transient failure with bounded backoff.
+
+        N2 (contract section 10): a timeout, a dropped connection, a 5xx or a
+        429 is Open-Meteo being transiently unavailable, not a reason to give
+        up on this trail for the whole poll interval -- so each is retried up
+        to `max_attempts` times before becoming a `ProviderError`.
+
+        A malformed payload is different in kind and is never retried: bad
+        JSON, or a response missing the fields this adapter needs, is what the
+        provider actually sent, and asking again cannot change that. Raising
+        immediately here is what `_to_reading` / `_to_forecast` already assume
+        -- they interpret a shape that arrived, not one in flight.
+        """
+        last_exc: Exception | None = None
+        for attempt in range(1, self._max_attempts + 1):
+            try:
+                response = await self._client.get(self._endpoint, params=params)
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                if attempt == self._max_attempts:
+                    logger.warning(
+                        "open-meteo %s request failed after %d attempts: %s",
+                        what,
+                        attempt,
+                        exc,
+                    )
+                    raise ProviderError(
+                        f"open-meteo {what} request failed: {exc}"
+                    ) from exc
+                await self._backoff(attempt)
+                continue
+
+            if response.status_code == 429 or 500 <= response.status_code < 600:
+                last_exc = None
+                if attempt == self._max_attempts:
+                    logger.warning(
+                        "open-meteo %s request still answering %s after %d attempts",
+                        what,
+                        response.status_code,
+                        attempt,
+                    )
+                    raise ProviderError(
+                        f"open-meteo {what} request failed: "
+                        f"HTTP {response.status_code} after {attempt} attempts"
+                    )
+                await self._backoff(attempt)
+                continue
+
+            try:
+                response.raise_for_status()
+            except httpx.HTTPError as exc:
+                # Any other 4xx: the request itself is wrong (bad coordinates,
+                # bad params). Retrying an identical request cannot help.
+                raise ProviderError(f"open-meteo {what} request failed: {exc}") from exc
+
+            try:
+                return response.json()
+            except ValueError as exc:
+                # Malformed payload: never retried (see docstring above).
+                raise ProviderError(
+                    f"open-meteo returned invalid JSON for the {what}: {exc}"
+                ) from exc
+
+        # Unreachable in practice -- every branch above either returns or raises
+        # on the final attempt -- but keeps the method honestly typed.
+        raise ProviderError(f"open-meteo {what} request failed: {last_exc}")
+
+    async def _backoff(self, attempt: int) -> None:
+        await self._sleep(self._backoff_base * (2 ** (attempt - 1)))
 
     @staticmethod
     def _to_forecast(payload: dict, now: datetime) -> Forecast:

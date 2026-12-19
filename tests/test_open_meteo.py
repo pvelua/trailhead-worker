@@ -14,14 +14,31 @@ from trailhead_worker.providers.open_meteo import OpenMeteoProvider, accumulate
 from conftest import BASE, hours_ending
 
 
+async def no_sleep(_seconds):
+    return None
+
+
 def provider_returning(
-    payload, status: int = 200, now: datetime = BASE
+    payload, status: int = 200, now: datetime = BASE, **kwargs
 ) -> OpenMeteoProvider:
     transport = httpx.MockTransport(
         lambda request: httpx.Response(status, json=payload)
     )
     return OpenMeteoProvider(
-        httpx.AsyncClient(transport=transport), clock=lambda: now
+        httpx.AsyncClient(transport=transport),
+        clock=lambda: now,
+        sleep=no_sleep,
+        **kwargs,
+    )
+
+
+def provider_from_handler(handler, now: datetime = BASE, **kwargs) -> OpenMeteoProvider:
+    transport = httpx.MockTransport(handler)
+    return OpenMeteoProvider(
+        httpx.AsyncClient(transport=transport),
+        clock=lambda: now,
+        sleep=no_sleep,
+        **kwargs,
     )
 
 
@@ -139,7 +156,7 @@ async def test_missing_hours_count_as_no_rain_rather_than_failing(open_meteo_pay
 
 
 async def test_http_error_becomes_a_provider_error(open_meteo_payload):
-    provider = provider_returning({"error": True}, status=503)
+    provider = provider_returning({"error": True}, status=503, max_attempts=1)
     with pytest.raises(ProviderError):
         await provider.fetch(51.5, -1.2)
 
@@ -176,6 +193,189 @@ def test_accumulate_window_is_exclusive_at_the_start_inclusive_at_the_end():
     precipitation = [7.0] + [0.0] * 23 + [3.0]
 
     assert accumulate(times, precipitation, 24, end) == 3.0
+
+
+# -- N2 (contract section 10): the worker survives its provider -----------------
+#
+# Fixture tests only -- no live provider calls (Working Agreement section 6 /
+# section 10). Each class the backlog names (timeout, 5xx, 429, malformed) gets
+# its own test, both retried-then-recovers and retried-then-exhausted, plus the
+# two "never retried" cases: a malformed payload, and a non-retryable 4xx.
+
+
+async def test_a_timeout_is_retried_and_then_succeeds(open_meteo_payload):
+    attempts = []
+    payload = open_meteo_payload(hours=4)
+
+    def handler(request):
+        attempts.append(request)
+        if len(attempts) < 3:
+            raise httpx.ConnectTimeout("timed out", request=request)
+        return httpx.Response(200, json=payload)
+
+    provider = provider_from_handler(handler)
+    reading = await provider.fetch(51.5, -1.2)
+
+    assert len(attempts) == 3
+    assert reading.temperature_c == 14.5
+
+
+async def test_persistent_timeouts_exhaust_retries_and_raise_provider_error():
+    attempts = []
+
+    def handler(request):
+        attempts.append(request)
+        raise httpx.ConnectTimeout("timed out", request=request)
+
+    provider = provider_from_handler(handler, max_attempts=3)
+    with pytest.raises(ProviderError):
+        await provider.fetch(51.5, -1.2)
+    assert len(attempts) == 3
+
+
+async def test_a_connection_error_is_retried_then_reported_as_a_provider_error():
+    attempts = []
+
+    def handler(request):
+        attempts.append(request)
+        raise httpx.ConnectError("refused", request=request)
+
+    provider = provider_from_handler(handler, max_attempts=2)
+    with pytest.raises(ProviderError):
+        await provider.fetch(51.5, -1.2)
+    assert len(attempts) == 2
+
+
+async def test_a_5xx_is_retried_and_then_succeeds(open_meteo_payload):
+    attempts = []
+    payload = open_meteo_payload(hours=4)
+
+    def handler(request):
+        attempts.append(request)
+        if len(attempts) < 3:
+            return httpx.Response(503)
+        return httpx.Response(200, json=payload)
+
+    provider = provider_from_handler(handler)
+    reading = await provider.fetch(51.5, -1.2)
+
+    assert len(attempts) == 3
+    assert reading.temperature_c == 14.5
+
+
+async def test_persistent_5xx_gives_up_after_max_attempts():
+    attempts = []
+
+    def handler(request):
+        attempts.append(request)
+        return httpx.Response(500)
+
+    provider = provider_from_handler(handler, max_attempts=3)
+    with pytest.raises(ProviderError):
+        await provider.fetch(51.5, -1.2)
+    assert len(attempts) == 3
+
+
+async def test_a_429_is_retried_and_then_succeeds(open_meteo_payload):
+    """Open-Meteo's rate limit. raise_for_status alone cannot tell a 429 from
+    any other 4xx, so it must be classified before that generic path runs."""
+    attempts = []
+    payload = open_meteo_payload(hours=4)
+
+    def handler(request):
+        attempts.append(request)
+        if len(attempts) < 2:
+            return httpx.Response(429)
+        return httpx.Response(200, json=payload)
+
+    provider = provider_from_handler(handler)
+    reading = await provider.fetch(51.5, -1.2)
+
+    assert len(attempts) == 2
+    assert reading.temperature_c == 14.5
+
+
+async def test_persistent_429_gives_up_after_max_attempts():
+    attempts = []
+
+    def handler(request):
+        attempts.append(request)
+        return httpx.Response(429)
+
+    provider = provider_from_handler(handler, max_attempts=3)
+    with pytest.raises(ProviderError):
+        await provider.fetch(51.5, -1.2)
+    assert len(attempts) == 3
+
+
+async def test_a_non_retryable_4xx_is_not_retried():
+    """A 400/401/403/... means the request itself is wrong; asking again cannot help."""
+    attempts = []
+
+    def handler(request):
+        attempts.append(request)
+        return httpx.Response(400, json={"detail": "bad request"})
+
+    provider = provider_from_handler(handler, max_attempts=4)
+    with pytest.raises(ProviderError):
+        await provider.fetch(51.5, -1.2)
+    assert len(attempts) == 1, "retrying an identical bad request cannot help"
+
+
+async def test_malformed_json_is_never_retried():
+    """Bad JSON is what the provider already sent; retrying cannot change it."""
+    attempts = []
+
+    def handler(request):
+        attempts.append(request)
+        return httpx.Response(200, content=b"not json at all")
+
+    provider = provider_from_handler(handler, max_attempts=4)
+    with pytest.raises(ProviderError):
+        await provider.fetch(51.5, -1.2)
+    assert len(attempts) == 1, "the payload cannot change on a retry"
+
+
+async def test_malformed_fields_are_never_retried():
+    attempts = []
+
+    def handler(request):
+        attempts.append(request)
+        return httpx.Response(200, json={"hourly": {"time": ["2026-08-10T06:00"]}})
+
+    provider = provider_from_handler(handler, max_attempts=4)
+    with pytest.raises(ProviderError):
+        await provider.fetch(51.5, -1.2)
+    assert len(attempts) == 1
+
+
+async def test_a_cycle_in_which_the_provider_fully_recovers_after_retrying(
+    open_meteo_payload,
+):
+    """Belt-and-braces: the retry path, exercised once through fetch_forecast too."""
+    attempts = []
+    payload = {
+        "daily": {
+            "time": [(BASE.date() + timedelta(days=1)).isoformat()],
+            "precipitation_sum": [1.5],
+            "precipitation_probability_max": [80],
+            "temperature_2m_min": [9.0],
+            "temperature_2m_max": [16.0],
+            "snowfall_sum": [0.0],
+        }
+    }
+
+    def handler(request):
+        attempts.append(request)
+        if len(attempts) < 2:
+            return httpx.Response(502)
+        return httpx.Response(200, json=payload)
+
+    provider = provider_from_handler(handler)
+    forecast = await provider.fetch_forecast(51.5, -1.2)
+
+    assert len(attempts) == 2
+    assert len(forecast.days) == 1
 
 
 # -- contract section 9.2 / guarantee (w4): what the worker may send -----------
@@ -258,6 +458,13 @@ async def test_a_forecast_with_no_complete_future_day_is_a_provider_error():
         await provider_returning(payload).fetch_forecast(51.5, -1.2)
 
 
+async def test_a_forecast_response_missing_daily_fields_is_a_provider_error():
+    with pytest.raises(ProviderError):
+        await provider_returning({"daily": {"time": ["2026-08-11"]}}).fetch_forecast(
+            51.5, -1.2
+        )
+
+
 async def test_retrieved_at_is_the_clock_not_a_provider_field():
     """Open-Meteo publishes no issue time, so the fetch instant is the ordering key."""
     now = BASE + timedelta(minutes=37)
@@ -288,13 +495,6 @@ async def test_mismatched_daily_series_are_a_provider_error():
     payload["daily"]["snowfall_sum"] = [0.0]
     with pytest.raises(ProviderError):
         await provider_returning(payload).fetch_forecast(51.5, -1.2)
-
-
-async def test_a_forecast_response_missing_daily_fields_is_a_provider_error():
-    with pytest.raises(ProviderError):
-        await provider_returning({"daily": {"time": ["2026-08-11"]}}).fetch_forecast(
-            51.5, -1.2
-        )
 
 
 async def test_a_negative_precipitation_total_is_dropped_not_sent(caplog):

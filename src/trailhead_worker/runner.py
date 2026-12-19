@@ -23,7 +23,11 @@ def build_cycle(client: httpx.AsyncClient, settings: Settings) -> PollingCycle:
             max_attempts=settings.max_attempts,
             backoff_base_seconds=settings.backoff_base_seconds,
         ),
-        provider=OpenMeteoProvider(client),
+        provider=OpenMeteoProvider(
+            client,
+            max_attempts=settings.max_attempts,
+            backoff_base_seconds=settings.backoff_base_seconds,
+        ),
     )
 
 
